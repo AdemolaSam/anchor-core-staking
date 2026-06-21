@@ -1,13 +1,15 @@
+use crate::error::ErrorCode;
+use crate::state::Config;
 use anchor_lang::prelude::*;
 use mpl_core::{
-    ID as MPL_CORE_ID,
     accounts::{BaseAssetV1, BaseCollectionV1},
-    instructions::{AddPluginV1CpiBuilder, UpdatePluginV1CpiBuilder},
-    types::{UpdateAuthority, Attribute, Attributes, Plugin, PluginAuthority, PluginType, FreezeDelegate},
     fetch_plugin,
+    instructions::{AddPluginV1CpiBuilder, UpdatePluginV1CpiBuilder},
+    types::{
+        Attribute, Attributes, FreezeDelegate, Plugin, PluginAuthority, PluginType, UpdateAuthority,
+    },
+    ID as MPL_CORE_ID,
 };
-use crate::state::Config;
-use crate::error::ErrorCode;
 
 #[derive(Accounts)]
 pub struct Stake<'info> {
@@ -40,47 +42,47 @@ pub struct Stake<'info> {
     #[account(address = MPL_CORE_ID)]
     pub mpl_core_program: UncheckedAccount<'info>,
 }
-pub fn handler(ctx: Context<Stake>) -> Result<()> {
 
-    // We start by fetching the existing attributes (if they exist)
+pub fn handler(ctx: Context<Stake>) -> Result<()> {
+    // ===== ASSET ATTRIBUTES (staking state) =====
+
     let attributes_fetched: Option<Attributes> = fetch_plugin::<BaseAssetV1, Attributes>(
-        &ctx.accounts.asset.to_account_info(), 
+        &ctx.accounts.asset.to_account_info(),
         PluginType::Attributes,
     )
     .ok()
-    .map(|(_,attrs,_)| attrs);
+    .map(|(_, attrs, _)| attrs);
 
-    
-    // Prepare the Attributes list to add or update based on the existing attributes
     let mut attributes_list: Vec<Attribute> = Vec::new();
 
-    // Loop to all attributes and save only the ones that are not the Staking attributes ("staked" and "staked_at")
-    // If we find the "staked" attribute already present, we need to make sure the asset is not already staked
+    // Keep everything except the staking-related keys; validate not already staked
     if let Some(attributes) = &attributes_fetched {
         for attribute in &attributes.attribute_list {
             if attribute.key == "staked" {
                 require!(attribute.value == "false", ErrorCode::AlreadyStaked);
-            }
-            else if attribute.key != "staked_at" {
+            } else if attribute.key != "staked_at" && attribute.key != "last_claim_at" {
                 attributes_list.push(attribute.clone());
             }
         }
     }
 
-    // Add the Staking attributes
+    let now = Clock::get()?.unix_timestamp.to_string();
+
+    // staked_at marks the start of THIS staking session (used for freeze period)
     attributes_list.push(Attribute {
         key: "staked".to_string(),
         value: "true".to_string(),
     });
     attributes_list.push(Attribute {
         key: "staked_at".to_string(),
-        value: Clock::get()?.unix_timestamp.to_string(),
+        value: now.clone(),
+    });
+    // last_claim_at marks the last time rewards were paid out (claim or stake start)
+    attributes_list.push(Attribute {
+        key: "last_claim_at".to_string(),
+        value: now,
     });
 
-    // Now that we have the complete list of Attributes we either add the Plugin or Update the existing one
-    // The Attributes Plugin is an Authority-Managed Plugin, so it needs to be signed by the update authority (PDA of the program)
-
-    // Prepare signing seeds for the update authority
     let collection_key = ctx.accounts.collection.key();
     let signer_seeds = &[
         b"update_authority",
@@ -88,41 +90,100 @@ pub fn handler(ctx: Context<Stake>) -> Result<()> {
         &[ctx.bumps.update_authority],
     ];
 
-    // If the Attributes Plugin does not exist, we add it
     if attributes_fetched.is_none() {
         AddPluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
-        .asset(&ctx.accounts.asset.to_account_info())
-        .collection(Some(&ctx.accounts.collection.to_account_info()))
-        .payer(&ctx.accounts.owner.to_account_info())
-        .authority(Some(&ctx.accounts.update_authority.to_account_info()))
-        .system_program(&ctx.accounts.system_program.to_account_info())
-        .plugin(Plugin::Attributes(Attributes { attribute_list: attributes_list }))
-        .init_authority(PluginAuthority::UpdateAuthority)
-        .invoke_signed(&[signer_seeds])?;
-    }
-    // If the Attributes Plugin exists, we update it
-    else {
+            .asset(&ctx.accounts.asset.to_account_info())
+            .collection(Some(&ctx.accounts.collection.to_account_info()))
+            .payer(&ctx.accounts.owner.to_account_info())
+            .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+            .system_program(&ctx.accounts.system_program.to_account_info())
+            .plugin(Plugin::Attributes(Attributes {
+                attribute_list: attributes_list,
+            }))
+            .init_authority(PluginAuthority::UpdateAuthority)
+            .invoke_signed(&[signer_seeds])?;
+    } else {
         UpdatePluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
-        .asset(&ctx.accounts.asset.to_account_info())
-        .collection(Some(&ctx.accounts.collection.to_account_info()))
-        .payer(&ctx.accounts.owner.to_account_info())
-        .authority(Some(&ctx.accounts.update_authority.to_account_info()))
-        .system_program(&ctx.accounts.system_program.to_account_info())
-        .plugin(Plugin::Attributes(Attributes { attribute_list: attributes_list }))
-        .invoke_signed(&[signer_seeds])?;
+            .asset(&ctx.accounts.asset.to_account_info())
+            .collection(Some(&ctx.accounts.collection.to_account_info()))
+            .payer(&ctx.accounts.owner.to_account_info())
+            .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+            .system_program(&ctx.accounts.system_program.to_account_info())
+            .plugin(Plugin::Attributes(Attributes {
+                attribute_list: attributes_list,
+            }))
+            .invoke_signed(&[signer_seeds])?;
     }
 
-    // Freeze the asset with the FreezeDelegate Plugin
-    // Note that the FreezeDelegate is a Owner-Managed Plugin, so it needs to be signed by the owner
+    // Freeze the asset (owner-managed plugin, signed by owner)
     AddPluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
-    .asset(&ctx.accounts.asset.to_account_info())
-    .collection(Some(&ctx.accounts.collection.to_account_info()))
-    .payer(&ctx.accounts.owner.to_account_info())
-    .authority(Some(&ctx.accounts.owner.to_account_info()))
-    .system_program(&ctx.accounts.system_program.to_account_info())
-    .plugin(Plugin::FreezeDelegate(FreezeDelegate { frozen: true }))
-    .init_authority(PluginAuthority::UpdateAuthority)
-    .invoke()?;
+        .asset(&ctx.accounts.asset.to_account_info())
+        .collection(Some(&ctx.accounts.collection.to_account_info()))
+        .payer(&ctx.accounts.owner.to_account_info())
+        .authority(Some(&ctx.accounts.owner.to_account_info()))
+        .system_program(&ctx.accounts.system_program.to_account_info())
+        .plugin(Plugin::FreezeDelegate(FreezeDelegate { frozen: true }))
+        .init_authority(PluginAuthority::UpdateAuthority)
+        .invoke()?;
+
+    // ===== COLLECTION ATTRIBUTES (staked_count) =====
+
+    let collection_attributes_fetched: Option<Attributes> =
+        fetch_plugin::<BaseCollectionV1, Attributes>(
+            &ctx.accounts.collection.to_account_info(),
+            PluginType::Attributes,
+        )
+        .ok()
+        .map(|(_, attrs, _)| attrs);
+
+    let mut collection_attributes_list: Vec<Attribute> = Vec::new();
+    let mut current_count: u64 = 0;
+
+    if let Some(attrs) = &collection_attributes_fetched {
+        for attribute in &attrs.attribute_list {
+            if attribute.key == "staked_count" {
+                current_count = attribute
+                    .value
+                    .parse::<u64>()
+                    .map_err(|_| ErrorCode::InvalidCollectionAttributes)?;
+            } else {
+                collection_attributes_list.push(attribute.clone());
+            }
+        }
+    }
+
+    current_count = current_count
+        .checked_add(1)
+        .ok_or(ErrorCode::InvalidCollectionAttributes)?;
+    collection_attributes_list.push(Attribute {
+        key: "staked_count".to_string(),
+        value: current_count.to_string(),
+    });
+
+    if collection_attributes_fetched.is_none() {
+        AddPluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
+            .asset(&ctx.accounts.collection.to_account_info())
+            .collection(None)
+            .payer(&ctx.accounts.owner.to_account_info())
+            .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+            .system_program(&ctx.accounts.system_program.to_account_info())
+            .plugin(Plugin::Attributes(Attributes {
+                attribute_list: collection_attributes_list,
+            }))
+            .init_authority(PluginAuthority::UpdateAuthority)
+            .invoke_signed(&[signer_seeds])?;
+    } else {
+        UpdatePluginV1CpiBuilder::new(&ctx.accounts.mpl_core_program.to_account_info())
+            .asset(&ctx.accounts.collection.to_account_info())
+            .collection(None)
+            .payer(&ctx.accounts.owner.to_account_info())
+            .authority(Some(&ctx.accounts.update_authority.to_account_info()))
+            .system_program(&ctx.accounts.system_program.to_account_info())
+            .plugin(Plugin::Attributes(Attributes {
+                attribute_list: collection_attributes_list,
+            }))
+            .invoke_signed(&[signer_seeds])?;
+    }
 
     Ok(())
 }
